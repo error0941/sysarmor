@@ -1,4 +1,4 @@
-#include <stdio.h>
+include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -6,7 +6,43 @@
 #include <errno.h>
 
 #define VERSION "1.0.0-PROD"
+typedef struct {
+    int dry_run;
+    int check_only;
+    int json_output;
+    const char *config_path;
+} Config;
 
+typedef struct {
+    uid_t expected_uid;
+    gid_t expected_gid;
+    int findings_count;
+    int changes_count;
+} AuditStats;
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+            "Kullanim: sudo %s [--dry-run] [--check] [--json] [--config dosya]\n",
+            prog);
+}
+
+static int parse_args(int argc, char **argv, Config *cfg) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dry-run") == 0) {
+            cfg->dry_run = 1;
+        } else if (strcmp(argv[i], "--check") == 0) {
+            cfg->check_only = 1;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            cfg->json_output = 1;
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            cfg->config_path = argv[++i];
+        } else {
+            print_usage(argv[0]);
+            return -1;
+        }
+    }
+    return 0;
+}
 // 3 argümanlı sistem çağrıları için Assembly bloğu
 static inline long raw_syscall3(long number, long arg1, long arg2, long arg3) {
     long ret;
@@ -30,7 +66,42 @@ static inline long raw_syscall4(long number, long arg1, long arg2, long arg3, lo
     );
     return ret;
 }
+static void check_ownership_and_bits(const char *path, const struct stat *st, AuditStats *stats) {
+    if (st->st_uid != stats->expected_uid || st->st_gid != stats->expected_gid) {
+        stats->findings_count++;
+        fprintf(stderr, "    [!] SAHIPLIK UYARISI: '%s' uid=%u gid=%u\n",
+                path, (unsigned)st->st_uid, (unsigned)st->st_gid);
+    }
 
+    if (st->st_mode & (S_ISUID | S_ISGID)) {
+        stats->findings_count++;
+        fprintf(stderr, "    [!] OZEL BIT: '%s' SUID/SGID aktif (0%o)\n",
+                path, st->st_mode & 07777);
+    }
+}
+
+static int apply_mode_hardening(int fd, const char *path, mode_t current_mode,
+                                const Config *cfg, AuditStats *stats) {
+    mode_t secured_mode = current_mode & ~S_IWOTH;
+    stats->findings_count++;
+
+    if (cfg->dry_run || cfg->check_only) {
+        printf("    [DRY-RUN] '%s': 0%o -> 0%o\n", path, current_mode & 07777, secured_mode & 07777);
+        return 0;
+    }
+
+    long rc = raw_syscall3(91, fd, secured_mode, 0);
+    if (rc == 0) {
+        stats->changes_count++;
+        printf("    [+] BASARILI: '%s' izinleri sikilastirildi (0%o -> 0%o).\n",
+               path, current_mode & 07777, secured_mode & 07777);
+        return 0;
+    }
+
+    errno = (int)(-rc);
+    perror("    [-] fchmod hatasi");
+    return -1;
+}
 // Kritik dosya izinlerini denetleyen ve açık kapatan endüstriyel fonksiyon
 void audit_and_harden_file(const char *path) {
     // O_NOFOLLOW: Symlink (sembolik bağ) tuzaklarına karşı koruma sağlar.
@@ -76,10 +147,60 @@ void audit_and_harden_file(const char *path) {
 
     close(fd);
 }
+static void record_audit_event(const char *path, mode_t before, mode_t after, int dry_run) {
+    FILE *logf = fopen("/var/log/sysarmor_audit.log", "a");
+    if (!logf) {
+        return;
+    }
+    fprintf(logf, "path=%s before=0%o after=0%o dry_run=%d\n",
+            path, before & 07777, after & 07777, dry_run);
+    fclose(logf);
+}
 
+static int load_targets_from_file(const char *path, const char ***out_targets, size_t *out_count) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        perror("[-] config acilamadi");
+        return -1;
+    }
+
+    char line[4096];
+    size_t cap = 8, count = 0;
+    const char **list = calloc(cap, sizeof(char *));
+    if (!list) {
+        fclose(fp);
+        return -1;
+    }
+
+    while (fgets(line, sizeof(line), fp)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (line[0] == '\0' || line[0] == '#') {
+            continue;
+        }
+        if (count == cap) {
+            cap *= 2;
+            const char **tmp = realloc(list, cap * sizeof(char *));
+            if (!tmp) {
+                fclose(fp);
+                return -1;
+            }
+            list = tmp;
+        }
+        list[count++] = strdup(line);
+    }
+
+    fclose(fp);
+    *out_targets = list;
+    *out_count = count;
+    return 0;
+}
 int main(int argc, char *argv[]) {
     // Root yetkisi kontrolü (Sistem dosyalarını değiştirmek için zorunludur)
     if (getuid() != 0) {
+        Config cfg = {0};
+    if (parse_args(argc, argv, &cfg) != 0) {
+        return 1;
+    }
         fprintf(stderr, "[!] HATA: Bu program sistem düzeyinde sıkılaştırma yapmak için root (sudo) yetkisi gerektirir!\n");
         fprintf(stderr, "[!] Kullanım: sudo %s\n", argv[0]);
         return 1;
