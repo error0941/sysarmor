@@ -49,10 +49,11 @@ static inline long raw_syscall3(long number, long arg1, long arg2, long arg3) {
 
 static inline long raw_syscall4(long number, long arg1, long arg2, long arg3, long arg4) {
     long ret;
+    register long r10_arg __asm__("r10") = arg4;
     __asm__ volatile (
         "syscall"
         : "=a" (ret)
-        : "a" (number), "D" (arg1), "S" (arg2), "d" (arg3), "r10" (arg4)
+        : "a" (number), "D" (arg1), "S" (arg2), "d" (arg3), "r" (r10_arg)
         : "rcx", "r11", "memory"
     );
     return ret;
@@ -159,7 +160,6 @@ static void audit_and_harden_file(const char *path, const Config *cfg,
                                   int use_color, AuditStats *stats) {
     const char *c_cyan   = use_color ? CLR_CYAN : "";
     const char *c_green  = use_color ? CLR_GREEN : "";
-    const char *c_yellow = use_color ? CLR_YELLOW : "";
     const char *c_red    = use_color ? CLR_RED : "";
     const char *c_gray   = use_color ? CLR_GRAY : "";
     const char *c_reset  = use_color ? CLR_RESET : "";
